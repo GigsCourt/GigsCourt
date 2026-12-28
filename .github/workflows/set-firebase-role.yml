@@ -7,7 +7,7 @@ jobs:
   set-role:
     runs-on: ubuntu-latest
     steps:
-      - name: Set role: authenticated on all Firebase users
+      - name: Set Firebase role claim on all users
         env:
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
