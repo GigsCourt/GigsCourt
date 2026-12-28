@@ -170,3 +170,50 @@ create table if not exists public.app_settings (
 create table if not exists public.admin_emails (
   email text primary key
 );
+
+-- ============================================================
+-- Chunk 3: indexes
+-- ============================================================
+
+-- Spatial index — powers the home-page distance sort
+create index if not exists stores_location_gist_idx
+  on public.stores using GIST (location);
+
+-- Store tab: load the owner's own store
+create index if not exists stores_owner_idx
+  on public.stores (owner_id);
+
+-- Rating tiebreaker + admin top-stores queries
+create index if not exists stores_rating_idx
+  on public.stores (average_rating desc, rating_count desc);
+
+-- Search: find stores offering a given service
+create index if not exists store_services_service_idx
+  on public.store_services (service_id, store_id);
+
+-- Rating thread: one client's history with a store, newest first
+create index if not exists ratings_store_client_idx
+  on public.ratings (store_id, client_id, created_at desc);
+
+-- Trigram search on service names (pg_trgm lives in extensions schema)
+create index if not exists services_name_trgm_idx
+  on public.services using gin (name extensions.gin_trgm_ops);
+
+-- Trigram search on aliases (e.g. "barbing" → Barber)
+create index if not exists service_aliases_alias_trgm_idx
+  on public.service_aliases using gin (alias extensions.gin_trgm_ops);
+
+-- Chat list: conversations by client, and provider-side lookup by store
+create index if not exists conversations_client_idx
+  on public.conversations (client_id);
+
+create index if not exists conversations_store_idx
+  on public.conversations (store_id);
+
+-- Notifications: newest first per user
+create index if not exists notifications_user_idx
+  on public.notifications (user_id, created_at desc);
+
+-- Store portfolio: media ordered per store
+create index if not exists store_media_store_idx
+  on public.store_media (store_id, sort_order);
