@@ -922,3 +922,35 @@ drop policy if exists admin_emails_read on public.admin_emails;
 create policy admin_emails_read on public.admin_emails
   for select to authenticated
   using (public.is_admin());
+
+
+-- ============================================================
+-- Chunk 8: seed data
+-- ============================================================
+
+-- App settings singleton (early access on, gate off)
+insert into public.app_settings (id, early_access, signup_count, gate_enabled)
+values (1, true, 0, false)
+on conflict (id) do nothing;
+
+-- Admin allowlist — you
+insert into public.admin_emails (email)
+values ('gigscourt@gmail.com')
+on conflict (email) do nothing;
+
+-- Seed services catalog
+insert into public.services (name, normalized_name)
+values
+  ('Barber',          'barber'),
+  ('Hairstylist',     'hairstylist'),
+  ('Nail Tech',       'nail tech'),
+  ('Tailor',          'tailor'),
+  ('Makeup Artist',   'makeup artist'),
+  ('Photographer',    'photographer'),
+  ('Caterer',         'caterer'),
+  ('Cleaner',         'cleaner'),
+  ('Plumber',         'plumber'),
+  ('Electrician',     'electrician'),
+  ('Mechanic',        'mechanic'),
+  ('Tutor',           'tutor')
+on conflict (normalized_name) do nothing;
