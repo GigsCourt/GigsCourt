@@ -217,3 +217,168 @@ create index if not exists notifications_user_idx
 -- Store portfolio: media ordered per store
 create index if not exists store_media_store_idx
   on public.store_media (store_id, sort_order);
+
+
+-- ============================================================
+-- Chunk 4: nearby_stores RPC
+-- Cursor pagination (keyset) + frozen origin + as-of snapshot.
+-- Distance is the primary sort key. A farther store can never
+-- appear before a closer one.
+-- ============================================================
+
+create or replace function public.nearby_stores(
+  client_lat   double precision default null,
+  client_lng   double precision default null,
+  page_limit   integer default 20,
+  search_query text default null,
+  cursor       text default null
+)
+returns jsonb
+language plpgsql
+stable
+as $$
+declare
+  v_lat        double precision;
+  v_lng        double precision;
+  v_as_of      timestamptz;
+  v_last_d     double precision;
+  v_last_r     numeric;
+  v_last_c     integer;
+  v_last_id    uuid;
+  v_has_cursor boolean;
+  v_limit      integer;
+  v_origin     extensions.geography;
+  v_rows       jsonb := '[]'::jsonb;
+  v_next_cursor text := null;
+  v_count      integer := 0;
+  v_rec        record;
+  v_last_row   jsonb;
+  v_raw        jsonb;
+  v_query      text;
+begin
+  v_limit := greatest(1, least(coalesce(page_limit, 20), 50));
+
+  v_query := nullif(trim(coalesce(search_query, '')), '');
+  if v_query is not null then
+    v_query := '%' || v_query || '%';
+  end if;
+
+  if cursor is not null and length(cursor) > 0 then
+    begin
+      v_raw := convert_from(decode(cursor, 'base64'), 'utf8')::jsonb;
+      if not (
+        v_raw ? 'lat' and v_raw ? 'lng' and v_raw ? 't'
+        and v_raw ? 'd' and v_raw ? 'r' and v_raw ? 'c' and v_raw ? 'id'
+      ) then
+        raise exception 'INVALID_CURSOR' using errcode = '22023';
+      end if;
+      v_lat     := (v_raw ->> 'lat')::double precision;
+      v_lng     := (v_raw ->> 'lng')::double precision;
+      v_as_of   := (v_raw ->> 't')::timestamptz;
+      v_last_d  := (v_raw ->> 'd')::double precision;
+      v_last_r  := (v_raw ->> 'r')::numeric;
+      v_last_c  := (v_raw ->> 'c')::integer;
+      v_last_id := (v_raw ->> 'id')::uuid;
+      v_has_cursor := true;
+    exception when others then
+      raise exception 'INVALID_CURSOR' using errcode = '22023';
+    end;
+  else
+    if client_lat is null or client_lng is null then
+      raise exception 'LOCATION_REQUIRED' using errcode = '22023';
+    end if;
+    if client_lat < -90 or client_lat > 90 or client_lng < -180 or client_lng > 180 then
+      raise exception 'INVALID_COORDINATES' using errcode = '22023';
+    end if;
+    v_lat := client_lat;
+    v_lng := client_lng;
+    v_as_of := now();
+    v_has_cursor := false;
+  end if;
+
+  v_origin := extensions.st_setsrid(
+    extensions.st_makepoint(v_lng, v_lat), 4326
+  )::extensions.geography;
+
+  for v_rec in
+    select
+      s.id,
+      s.name,
+      s.profile_photo_url,
+      s.average_rating,
+      s.rating_count,
+      s.is_accepting_clients,
+      (s.location <-> v_origin) as distance_meters
+    from public.stores s
+    where s.created_at <= v_as_of
+      and (
+        not v_has_cursor
+        or (s.location <-> v_origin) > v_last_d
+        or ((s.location <-> v_origin) = v_last_d and s.average_rating < v_last_r)
+        or ((s.location <-> v_origin) = v_last_d and s.average_rating = v_last_r and s.rating_count < v_last_c)
+        or ((s.location <-> v_origin) = v_last_d and s.average_rating = v_last_r and s.rating_count = v_last_c and s.id > v_last_id)
+      )
+      and (
+        v_query is null
+        or exists (
+          select 1
+          from public.store_services ss
+          join public.services sv on sv.id = ss.service_id
+          left join public.service_aliases sa on sa.service_id = sv.id
+          where ss.store_id = s.id
+            and (sv.name ilike v_query or sa.alias ilike v_query)
+        )
+      )
+    order by (s.location <-> v_origin), s.average_rating desc, s.rating_count desc, s.id asc
+    limit v_limit + 1
+  loop
+    v_count := v_count + 1;
+    if v_count <= v_limit then
+      v_rows := v_rows || jsonb_build_object(
+        'id',                   v_rec.id,
+        'name',                 v_rec.name,
+        'profile_photo_url',    v_rec.profile_photo_url,
+        'average_rating',       v_rec.average_rating,
+        'rating_count',         v_rec.rating_count,
+        'is_accepting_clients', v_rec.is_accepting_clients,
+        'distance_meters',      v_rec.distance_meters
+      );
+      v_last_row := jsonb_build_object(
+        'd',  v_rec.distance_meters,
+        'r',  v_rec.average_rating,
+        'c',  v_rec.rating_count,
+        'id', v_rec.id
+      );
+    end if;
+  end loop;
+
+  if v_count > v_limit and v_last_row is not null then
+    v_next_cursor := replace(
+      encode(
+        convert_to(
+          jsonb_build_object(
+            'lat', v_lat,
+            'lng', v_lng,
+            't',   v_as_of,
+            'd',   v_last_row -> 'd',
+            'r',   v_last_row -> 'r',
+            'c',   v_last_row -> 'c',
+            'id',  v_last_row -> 'id'
+          )::text,
+          'utf8'
+        ),
+        'base64'
+      ),
+      E'\n', ''
+    );
+  end if;
+
+  return jsonb_build_object(
+    'rows',        v_rows,
+    'next_cursor', v_next_cursor
+  );
+end;
+$$;
+
+revoke all on function public.nearby_stores(double precision, double precision, integer, text, text) from public;
+grant execute on function public.nearby_stores(double precision, double precision, integer, text, text) to authenticated, service_role;
