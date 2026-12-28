@@ -682,3 +682,243 @@ create policy store_services_delete_own on public.store_services
          and s.owner_id = public.current_user_id()
     )
   );
+
+
+-- ============================================================
+-- Chunk 7: remaining RLS policies
+-- ============================================================
+
+-- ---------- ratings (append-only; must have chatted or called) ----------
+drop policy if exists ratings_read on public.ratings;
+create policy ratings_read on public.ratings
+  for select to authenticated using (true);
+
+drop policy if exists ratings_insert_own on public.ratings;
+create policy ratings_insert_own on public.ratings
+  for insert to authenticated
+  with check (
+    client_id = public.current_user_id()
+    and exists (
+      select 1 from public.store_engagements e
+       where e.store_id = ratings.store_id
+         and e.client_id = ratings.client_id
+         and (e.did_chat = true or e.did_call = true)
+    )
+  );
+
+-- ---------- store_current_ratings (read all; written by trigger) ----------
+drop policy if exists current_ratings_read on public.store_current_ratings;
+create policy current_ratings_read on public.store_current_ratings
+  for select to authenticated using (true);
+
+-- ---------- review_replies ----------
+drop policy if exists replies_read on public.review_replies;
+create policy replies_read on public.review_replies
+  for select to authenticated using (true);
+
+drop policy if exists replies_insert_own on public.review_replies;
+create policy replies_insert_own on public.review_replies
+  for insert to authenticated
+  with check (
+    provider_id = public.current_user_id()
+    and exists (
+      select 1 from public.ratings r
+      join public.stores s on s.id = r.store_id
+       where r.id = review_replies.rating_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+drop policy if exists replies_update_own on public.review_replies;
+create policy replies_update_own on public.review_replies
+  for update to authenticated
+  using (
+    provider_id = public.current_user_id()
+    and exists (
+      select 1 from public.ratings r
+      join public.stores s on s.id = r.store_id
+       where r.id = review_replies.rating_id
+         and s.owner_id = public.current_user_id()
+    )
+  )
+  with check (
+    provider_id = public.current_user_id()
+    and exists (
+      select 1 from public.ratings r
+      join public.stores s on s.id = r.store_id
+       where r.id = review_replies.rating_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+-- ---------- store_views (analytics; owner self-view excluded) ----------
+drop policy if exists views_insert_own on public.store_views;
+create policy views_insert_own on public.store_views
+  for insert to authenticated
+  with check (
+    viewer_id = public.current_user_id()
+    and exists (
+      select 1 from public.stores s
+       where s.id = store_views.store_id
+         and s.owner_id <> public.current_user_id()
+    )
+  );
+
+drop policy if exists views_read_owner on public.store_views;
+create policy views_read_owner on public.store_views
+  for select to authenticated
+  using (
+    public.is_admin()
+    or exists (
+      select 1 from public.stores s
+       where s.id = store_views.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+-- ---------- store_engagements (chat/call gate counter) ----------
+drop policy if exists engagements_insert_own on public.store_engagements;
+create policy engagements_insert_own on public.store_engagements
+  for insert to authenticated
+  with check (
+    client_id = public.current_user_id()
+    and exists (
+      select 1 from public.stores s
+       where s.id = store_engagements.store_id
+         and s.owner_id <> public.current_user_id()
+    )
+  );
+
+drop policy if exists engagements_read_owner on public.store_engagements;
+create policy engagements_read_owner on public.store_engagements
+  for select to authenticated
+  using (
+    public.is_admin()
+    or exists (
+      select 1 from public.stores s
+       where s.id = store_engagements.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+-- ---------- store_media ----------
+drop policy if exists media_read on public.store_media;
+create policy media_read on public.store_media
+  for select to authenticated using (true);
+
+drop policy if exists media_write_own on public.store_media;
+create policy media_write_own on public.store_media
+  for all to authenticated
+  using (
+    exists (
+      select 1 from public.stores s
+       where s.id = store_media.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.stores s
+       where s.id = store_media.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+-- ---------- store_contact ----------
+-- Direct reads: owner, admin, or an engaged client while the store is accepting.
+-- Call button for any viewer goes through the rate-limited request_call Edge Function.
+drop policy if exists contact_read on public.store_contact;
+create policy contact_read on public.store_contact
+  for select to authenticated
+  using (
+    public.is_admin()
+    or exists (
+      select 1 from public.stores s
+       where s.id = store_contact.store_id
+         and s.owner_id = public.current_user_id()
+    )
+    or (
+      exists (
+        select 1 from public.stores s
+         where s.id = store_contact.store_id
+           and s.is_accepting_clients = true
+      )
+      and exists (
+        select 1 from public.store_engagements e
+         where e.store_id = store_contact.store_id
+           and e.client_id = public.current_user_id()
+      )
+    )
+  );
+
+drop policy if exists contact_write_own on public.store_contact;
+create policy contact_write_own on public.store_contact
+  for all to authenticated
+  using (
+    exists (
+      select 1 from public.stores s
+       where s.id = store_contact.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.stores s
+       where s.id = store_contact.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+-- ---------- store_subscriptions (service-role writes only) ----------
+drop policy if exists subscriptions_read_own on public.store_subscriptions;
+create policy subscriptions_read_own on public.store_subscriptions
+  for select to authenticated
+  using (
+    public.is_admin()
+    or exists (
+      select 1 from public.stores s
+       where s.id = store_subscriptions.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+-- ---------- conversations ----------
+drop policy if exists conversations_read on public.conversations;
+create policy conversations_read on public.conversations
+  for select to authenticated
+  using (
+    client_id = public.current_user_id()
+    or exists (
+      select 1 from public.stores s
+       where s.id = conversations.store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+drop policy if exists conversations_insert on public.conversations;
+create policy conversations_insert on public.conversations
+  for insert to authenticated
+  with check (client_id = public.current_user_id());
+
+-- ---------- notifications ----------
+drop policy if exists notifications_read_own on public.notifications;
+create policy notifications_read_own on public.notifications
+  for select to authenticated
+  using (user_id = public.current_user_id());
+
+drop policy if exists notifications_update_own on public.notifications;
+create policy notifications_update_own on public.notifications
+  for update to authenticated
+  using (user_id = public.current_user_id())
+  with check (user_id = public.current_user_id());
+
+-- ---------- app_settings (read all; write service-role only) ----------
+drop policy if exists settings_read on public.app_settings;
+create policy settings_read on public.app_settings
+  for select to authenticated using (true);
+
+-- ---------- admin_emails (admin read only; write via SQL/service-role) ----------
+drop policy if exists admin_emails_read on public.admin_emails;
+create policy admin_emails_read on public.admin_emails
+  for select to authenticated
+  using (public.is_admin());
