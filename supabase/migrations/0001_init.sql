@@ -548,3 +548,137 @@ drop trigger if exists profiles_increment_signup on public.profiles;
 create trigger profiles_increment_signup
   after insert on public.profiles
   for each row execute function public.increment_signup_count();
+
+-- ============================================================
+-- Chunk 6: auth helpers + enable RLS + core policies
+-- ============================================================
+
+-- Helper: current Firebase user id (text, from JWT sub)
+create or replace function public.current_user_id()
+returns text
+language sql
+stable
+as $$
+  select nullif(auth.jwt() ->> 'sub', '');
+$$;
+
+-- Helper: admin check (security definer so it can read admin_emails
+-- without triggering RLS recursion on that table)
+create or replace function public.is_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+      from public.admin_emails a
+     where lower(a.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+  );
+$$;
+
+revoke all on function public.current_user_id() from public;
+grant execute on function public.current_user_id() to authenticated, service_role;
+
+revoke all on function public.is_admin() from public;
+grant execute on function public.is_admin() to authenticated, service_role;
+
+-- Enable RLS on every table
+alter table public.profiles               enable row level security;
+alter table public.stores                 enable row level security;
+alter table public.services               enable row level security;
+alter table public.service_aliases        enable row level security;
+alter table public.store_services         enable row level security;
+alter table public.ratings                enable row level security;
+alter table public.store_current_ratings  enable row level security;
+alter table public.review_replies         enable row level security;
+alter table public.store_views            enable row level security;
+alter table public.store_engagements      enable row level security;
+alter table public.store_media            enable row level security;
+alter table public.store_contact          enable row level security;
+alter table public.store_subscriptions    enable row level security;
+alter table public.conversations          enable row level security;
+alter table public.notifications          enable row level security;
+alter table public.app_settings           enable row level security;
+alter table public.admin_emails           enable row level security;
+
+-- ---------- profiles ----------
+drop policy if exists profiles_read on public.profiles;
+create policy profiles_read on public.profiles
+  for select to authenticated using (true);
+
+drop policy if exists profiles_insert_own on public.profiles;
+create policy profiles_insert_own on public.profiles
+  for insert to authenticated
+  with check (user_id = public.current_user_id());
+
+drop policy if exists profiles_update_own on public.profiles;
+create policy profiles_update_own on public.profiles
+  for update to authenticated
+  using (user_id = public.current_user_id())
+  with check (user_id = public.current_user_id());
+
+-- ---------- stores ----------
+drop policy if exists stores_read on public.stores;
+create policy stores_read on public.stores
+  for select to authenticated using (true);
+
+drop policy if exists stores_insert_own on public.stores;
+create policy stores_insert_own on public.stores
+  for insert to authenticated
+  with check (owner_id = public.current_user_id());
+
+drop policy if exists stores_update_own on public.stores;
+create policy stores_update_own on public.stores
+  for update to authenticated
+  using (owner_id = public.current_user_id())
+  with check (owner_id = public.current_user_id());
+
+-- ---------- services ----------
+drop policy if exists services_read on public.services;
+create policy services_read on public.services
+  for select to authenticated using (true);
+
+drop policy if exists services_insert on public.services;
+create policy services_insert on public.services
+  for insert to authenticated
+  with check (true);
+
+-- ---------- service_aliases ----------
+drop policy if exists aliases_read on public.service_aliases;
+create policy aliases_read on public.service_aliases
+  for select to authenticated using (true);
+
+drop policy if exists aliases_admin_write on public.service_aliases;
+create policy aliases_admin_write on public.service_aliases
+  for all to authenticated
+  using (public.is_admin())
+  with check (public.is_admin());
+
+-- ---------- store_services ----------
+drop policy if exists store_services_read on public.store_services;
+create policy store_services_read on public.store_services
+  for select to authenticated using (true);
+
+drop policy if exists store_services_insert_own on public.store_services;
+create policy store_services_insert_own on public.store_services
+  for insert to authenticated
+  with check (
+    exists (
+      select 1 from public.stores s
+       where s.id = store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
+
+drop policy if exists store_services_delete_own on public.store_services;
+create policy store_services_delete_own on public.store_services
+  for delete to authenticated
+  using (
+    exists (
+      select 1 from public.stores s
+       where s.id = store_id
+         and s.owner_id = public.current_user_id()
+    )
+  );
