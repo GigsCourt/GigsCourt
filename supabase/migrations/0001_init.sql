@@ -954,3 +954,44 @@ values
   ('Mechanic',        'mechanic'),
   ('Tutor',           'tutor')
 on conflict (normalized_name) do nothing;
+
+
+-- ============================================================
+-- Chunk 9: email verification enforcement
+-- Restrictive policy on every table: unverified Firebase tokens
+-- get no access, regardless of other policies.
+-- ============================================================
+
+create or replace function public.is_email_verified()
+returns boolean
+language sql
+stable
+as $$
+  select coalesce((auth.jwt() ->> 'email_verified')::boolean, false);
+$$;
+
+revoke all on function public.is_email_verified() from public;
+grant execute on function public.is_email_verified() to authenticated, service_role;
+
+do $$
+declare
+  tbl text;
+begin
+  for tbl in
+    select tablename
+      from pg_tables
+     where schemaname = 'public'
+       and tablename in (
+         'profiles','stores','services','service_aliases','store_services',
+         'ratings','store_current_ratings','review_replies','store_views',
+         'store_engagements','store_media','store_contact','store_subscriptions',
+         'conversations','notifications','app_settings','admin_emails'
+       )
+  loop
+    execute format('drop policy if exists require_verified_email on public.%I', tbl);
+    execute format(
+      'create policy require_verified_email on public.%I as restrictive for all to authenticated using (public.is_email_verified()) with check (public.is_email_verified())',
+      tbl
+    );
+  end loop;
+end $$;
