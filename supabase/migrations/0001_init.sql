@@ -382,3 +382,169 @@ $$;
 
 revoke all on function public.nearby_stores(double precision, double precision, integer, text, text) from public;
 grant execute on function public.nearby_stores(double precision, double precision, integer, text, text) to authenticated, service_role;
+
+
+-- ============================================================
+-- Chunk 5: trigger functions and triggers
+-- ============================================================
+
+-- 1. Recalculate whether a store is accepting clients
+create or replace function public.recalculate_accepting(p_store_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_gate       boolean;
+  v_sub_active boolean;
+  v_engaged    integer;
+begin
+  select coalesce(gate_enabled, false)
+    into v_gate
+    from public.app_settings
+   where id = 1;
+  v_gate := coalesce(v_gate, false);
+
+  select exists (
+    select 1
+      from public.store_subscriptions
+     where store_id = p_store_id
+       and status = 'active'
+       and (current_period_end is null or current_period_end > now())
+  ) into v_sub_active;
+
+  select coalesce(unique_engaged_count, 0)
+    into v_engaged
+    from public.stores
+   where id = p_store_id;
+
+  update public.stores
+     set is_accepting_clients = (not v_gate) or v_sub_active or v_engaged < 10
+   where id = p_store_id;
+end;
+$$;
+
+-- 2. Rating insert -> upsert current rating -> recompute average + unique count
+create or replace function public.refresh_store_rating()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_store_id uuid := new.store_id;
+begin
+  insert into public.store_current_ratings (store_id, client_id, rating, updated_at)
+  values (v_store_id, new.client_id, new.rating, now())
+  on conflict (store_id, client_id)
+  do update set rating = excluded.rating,
+                updated_at = now();
+
+  update public.stores
+     set average_rating = coalesce((
+           select round(avg(rating)::numeric, 2)
+             from public.store_current_ratings
+            where store_id = v_store_id
+         ), 0),
+         rating_count = (
+           select count(*)
+             from public.store_current_ratings
+            where store_id = v_store_id
+         )
+   where id = v_store_id;
+
+  return null;
+end;
+$$;
+
+-- 3. Store view insert -> increment capped view counter (analytics only)
+create or replace function public.increment_view_count()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  update public.stores
+     set unique_view_count = unique_view_count + 1
+   where id = new.store_id
+     and unique_view_count < 10
+     and owner_id <> new.viewer_id;
+
+  return null;
+end;
+$$;
+
+-- 4. Engagement insert -> increment engaged counter -> recalc accepting
+create or replace function public.increment_engagement_count()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  update public.stores
+     set unique_engaged_count = unique_engaged_count + 1
+   where id = new.store_id;
+
+  perform public.recalculate_accepting(new.store_id);
+  return null;
+end;
+$$;
+
+-- 5. Subscription change -> recalc accepting
+create or replace function public.sync_accepting_clients()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  perform public.recalculate_accepting(new.store_id);
+  return null;
+end;
+$$;
+
+-- 6. Profile insert -> increment signup counter
+create or replace function public.increment_signup_count()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  update public.app_settings
+     set signup_count = signup_count + 1
+   where id = 1;
+
+  return null;
+end;
+$$;
+
+-- Triggers
+
+drop trigger if exists ratings_refresh_store on public.ratings;
+create trigger ratings_refresh_store
+  after insert on public.ratings
+  for each row execute function public.refresh_store_rating();
+
+drop trigger if exists store_views_increment on public.store_views;
+create trigger store_views_increment
+  after insert on public.store_views
+  for each row execute function public.increment_view_count();
+
+drop trigger if exists store_engagements_increment on public.store_engagements;
+create trigger store_engagements_increment
+  after insert on public.store_engagements
+  for each row execute function public.increment_engagement_count();
+
+drop trigger if exists subscriptions_sync_store on public.store_subscriptions;
+create trigger subscriptions_sync_store
+  after insert or update on public.store_subscriptions
+  for each row execute function public.sync_accepting_clients();
+
+drop trigger if exists profiles_increment_signup on public.profiles;
+create trigger profiles_increment_signup
+  after insert on public.profiles
+  for each row execute function public.increment_signup_count();
