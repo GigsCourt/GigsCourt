@@ -1,0 +1,42 @@
+name: Set Firebase role claim
+
+on:
+  workflow_dispatch:
+
+jobs:
+  set-role:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set role: authenticated on all Firebase users
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT_JSON" ]; then
+            echo "::error::FIREBASE_SERVICE_ACCOUNT_JSON secret is not set"
+            exit 1
+          fi
+          npm install firebase-admin@13 --no-save --silent
+          node <<'NODE'
+          const admin = require('firebase-admin');
+          const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+          admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+
+          async function main() {
+            let nextPageToken;
+            let updated = 0;
+            do {
+              const list = await admin.auth().listUsers(1000, nextPageToken);
+              for (const user of list.users) {
+                await admin.auth().setCustomUserClaims(user.uid, {
+                  ...(user.customClaims || {}),
+                  role: 'authenticated',
+                });
+                updated++;
+              }
+              nextPageToken = list.pageToken;
+            } while (nextPageToken);
+            console.log(`Updated ${updated} user(s)`);
+          }
+
+          main().catch((err) => { console.error(err); process.exit(1); });
+          NODE
