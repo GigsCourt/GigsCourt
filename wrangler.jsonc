@@ -6,6 +6,9 @@
   "observability": {
     "enabled": true
   },
+  "vars": {
+    "FIREBASE_API_KEY": "AIzaSyBy7yCQGDqkZpiw_Q5NcZCZ0riEmzQAOWM"
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
